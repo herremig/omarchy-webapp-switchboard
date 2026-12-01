@@ -19,10 +19,16 @@ the panel offers **Reapply**.
 omarchy plugin add https://github.com/herremig/omarchy-webapp-switchboard --enable
 ```
 
+It lands with the status icons on the right. To put it beside the clock instead:
+
+```bash
+omarchy bar move herremig.webapp-switchboard --section centerEnd
+```
+
 Or copy the folder to `~/.config/omarchy/plugins/herremig.webapp-switchboard` and run:
 
 ```bash
-omarchy plugin enable herremig.webapp-switchboard --section centerEnd
+omarchy plugin enable herremig.webapp-switchboard
 ```
 
 If your web apps already have profiles set by hand, record them as the starting

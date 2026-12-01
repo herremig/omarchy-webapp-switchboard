@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "herremig.webapp-switchboard",
   "name": "Webapp Switchboard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "herremig",
   "license": "MIT",
   "description": "Choose which browser and which browser profile each installed Omarchy web app opens in.",
@@ -17,7 +17,7 @@
     "description": "Lists your web apps with a browser and a profile dropdown for each. Lights up when a reinstall has undone a setting.",
     "category": "System",
     "allowMultiple": false,
-    "defaultSection": "centerEnd",
+    "defaultSection": "right",
     "defaults": {
       "refreshIntervalMin": 30
     },
