@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+"""omarchy-webapp-switchboard: choose the browser and profile each Omarchy web app opens in.
+
+A web app is a .desktop file in ~/.local/share/applications whose Exec= runs
+omarchy-launch-webapp or an omarchy-webapp-handler-* script (the same test
+omarchy-webapp-remove uses), or this plugin's launcher.
+
+The desired setting per app lives in ~/.config/omarchy/webapp-switchboard.json;
+the desktop files hold the applied state. `reapply` brings the files back in
+line after omarchy-webapp-install rewrites one.
+"""
+
+import argparse
+import datetime
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LAUNCHER = os.path.join(HERE, "webapp-switchboard-launch")
+LAUNCHER_NAME = "webapp-switchboard-launch"
+
+HOME = os.path.expanduser("~")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+XDG_DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+XDG_DATA_DIRS = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+
+APPS_DIR = os.environ.get("WEBAPP_SWITCHBOARD_APPS_DIR") or os.path.join(XDG_DATA, "applications")
+CONFIG_PATH = os.environ.get("WEBAPP_SWITCHBOARD_CONFIG") or os.path.join(XDG_CONFIG, "omarchy", "webapp-switchboard.json")
+BACKUP_DIR = os.environ.get("WEBAPP_SWITCHBOARD_BACKUP_DIR") or os.path.join(XDG_STATE, "omarchy", "webapp-switchboard", "backups")
+KEEP_BACKUPS = 30
+
+# desktop id, short name, label, config dir under XDG_CONFIG, window class prefix.
+# The prefix is what the browser puts in front of an --app window's class;
+# chrome- is verified for Chromium, the others follow each browser's own name.
+BROWSERS = [
+    ("chromium.desktop", "chromium", "Chromium", "chromium", "chrome"),
+    ("google-chrome.desktop", "chrome", "Google Chrome", "google-chrome", "chrome"),
+    ("brave-browser.desktop", "brave", "Brave", "BraveSoftware/Brave-Browser", "brave"),
+    ("brave-origin.desktop", "brave-origin", "Brave Origin", "BraveSoftware/Brave-Origin", "brave"),
+    ("microsoft-edge.desktop", "edge", "Microsoft Edge", "microsoft-edge", "msedge"),
+    ("vivaldi-stable.desktop", "vivaldi", "Vivaldi", "vivaldi", "vivaldi"),
+    ("opera.desktop", "opera", "Opera", "opera", "opera"),
+    ("helium.desktop", "helium", "Helium", "net.imput.helium", "helium"),
+]
+# omarchy-launch-webapp accepts the default browser only when its desktop id
+# starts with one of these; anything else falls back to Chromium.
+CHROMIUM_FAMILY = ("google-chrome", "brave", "microsoft-edge", "opera", "vivaldi", "helium", "chromium")
+
+DESKTOP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.desktop$")
+# A profile folder name ends up inside a quoted Exec argument and a window
+# class, so keep it to what Chromium itself creates.
+PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
+WEBAPP_EXEC_RE = re.compile(r"^Exec=.*(omarchy-launch-webapp|omarchy-webapp-handler|" + LAUNCHER_NAME + ")")
+
+
+class Fail(Exception):
+    pass
+
+
+# --------------------------------------------------------------- browsers
+
+def data_dirs():
+    return [XDG_DATA] + [d for d in XDG_DATA_DIRS.split(":") if d]
+
+
+def browser_exec(desktop_id):
+    """First Exec command of the first desktop entry found, like omarchy-launch-webapp reads it."""
+    for d in data_dirs():
+        path = os.path.join(d, "applications", desktop_id)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Exec="):
+                        return line[5:].strip().split(" ")[0]
+        except OSError:
+            pass
+        return ""
+    return ""
+
+
+def browser_info(desktop_id):
+    for b in BROWSERS:
+        if b[0] == desktop_id:
+            return {"id": b[0], "short": b[1], "name": b[2], "configDir": os.path.join(XDG_CONFIG, b[3]), "classPrefix": b[4]}
+    return None
+
+
+def installed_browsers():
+    out = []
+    for b in BROWSERS:
+        cmd = browser_exec(b[0])
+        if cmd and shutil.which(cmd):
+            out.append(browser_info(b[0]))
+    return out
+
+
+def default_webapp_browser():
+    """The browser omarchy-launch-webapp would use right now."""
+    try:
+        browser = subprocess.run(["omarchy-cmd-default-browser"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        browser = ""
+    if not browser.startswith(CHROMIUM_FAMILY[:-1]):
+        browser = "chromium.desktop"
+    return browser
+
+
+def profiles(desktop_id):
+    """[(folder, display name)] from the browser's Local State."""
+    info = browser_info(desktop_id)
+    if not info:
+        return []
+    path = os.path.join(info["configDir"], "Local State")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cache = json.load(fh).get("profile", {}).get("info_cache", {})
+    except (OSError, ValueError, AttributeError):
+        cache = {}
+    out = []
+    for folder, meta in cache.items():
+        if not isinstance(folder, str) or not PROFILE_RE.match(folder):
+            continue
+        name = meta.get("name") if isinstance(meta, dict) else None
+        out.append((folder, str(name)[:80] if name else folder))
+    if not out:
+        out.append(("Default", "Default"))
+
+    def key(p):
+        if p[0] == "Default":
+            return (0, 0)
+        m = re.match(r"^Profile (\d+)$", p[0])
+        return (1, int(m.group(1))) if m else (2, p[0])
+
+    return sorted(out, key=key)
+
+
+def resolve_browser(arg):
+    """'' for Omarchy's default, else an installed browser's desktop id."""
+    if arg is None:
+        return None
+    a = arg.strip()
+    if a.lower() in ("", "default", "none", "omarchy"):
+        return ""
+    installed = installed_browsers()
+    for b in installed:
+        if a.lower() in (b["id"].lower(), b["short"].lower(), b["name"].lower(), b["id"][:-8].lower()):
+            return b["id"]
+    known = ", ".join(b["short"] for b in installed) or "none"
+    raise Fail(f"unknown or not installed browser '{arg}' (installed: {known})")
+
+
+def resolve_profile(arg, desktop_id):
+    """Profile folder for a folder or display name; '' clears it."""
+    if arg is None:
+        return None
+    a = arg.strip()
+    if a.lower() in ("", "none", "unset"):
+        return ""
+    effective = desktop_id or default_webapp_browser()
+    plist = profiles(effective)
+    for folder, _ in plist:
+        if folder == a:
+            return folder
+    for folder, _ in plist:
+        if folder.lower() == a.lower():
+            return folder
+    matches = [folder for folder, name in plist if name.lower() == a.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise Fail(f"profile name '{arg}' is ambiguous: {', '.join(matches)}")
+    names = ", ".join(f"{f} ({n})" for f, n in plist)
+    raise Fail(f"no profile '{arg}' in {browser_info(effective)['name']} (have: {names})")
+
+
+# ------------------------------------------------------------ desktop files
+
+def file_unescape(value):
+    """Desktop Entry string value -> plain string."""
+    out, i = [], 0
+    while i < len(value):
+        c = value[i]
+        if c == "\\" and i + 1 < len(value):
+            n = value[i + 1]
+            out.append({"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(n, "\\" + n))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def file_escape(value):
+    """Mirror of desktop_string_escape in omarchy-webapp-install."""
+    value = value.replace("\\", "\\\\").replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
+    if value.startswith(" "):
+        value = "\\s" + value[1:]
+    return value
+
+
+def split_exec(s):
+    """Split an Exec value into (raw, decoded) tokens per the freedesktop Exec rules.
+
+    The raw text is kept so tokens we don't change are written back exactly as
+    they were, quoting and all.
+    """
+    tokens, i, n = [], 0, len(s)
+    while i < n:
+        if s[i] in " \t":
+            i += 1
+            continue
+        start, val = i, []
+        while i < n and s[i] not in " \t":
+            if s[i] == '"':
+                i += 1
+                while i < n and s[i] != '"':
+                    if s[i] == "\\" and i + 1 < n and s[i + 1] in '"`$\\':
+                        val.append(s[i + 1])
+                        i += 2
+                    else:
+                        val.append(s[i])
+                        i += 1
+                if i >= n:
+                    raise Fail("unterminated quote in Exec")
+                i += 1
+            else:
+                val.append(s[i])
+                i += 1
+        tokens.append((s[start:i], "".join(val).replace("%%", "%")))
+    return tokens
+
+
+def exec_quote(value, always=False):
+    """One Exec argument, quoted like desktop_exec_arg when it needs it."""
+    if not always and re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", value) and "%" not in value:
+        return value
+    esc = value.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
+    return f'"{esc}"'
+
+
+def parse_exec(value):
+    """Recognise one of the launch forms. Returns a dict, or raises Fail."""
+    toks = split_exec(value)
+    if not toks:
+        raise Fail("empty Exec")
+    base = os.path.basename(toks[0][1])
+    p = {"kind": None, "browser": "", "profile": "", "url": "", "urlRaw": "", "extras": [], "handler": []}
+
+    rest = toks[1:]
+    if base == LAUNCHER_NAME:
+        i = 0
+        while i < len(rest):
+            v = rest[i][1]
+            if v in ("--browser", "--profile") and i + 1 < len(rest):
+                p[v[2:]] = rest[i + 1][1]
+                i += 2
+            elif v == "--url":
+                p["kind"] = "url"
+                rest = rest[i + 1:]
+                break
+            elif v == "--handler":
+                p["kind"] = "handler"
+                p["handler"] = [t[0] for t in rest[i + 1:]]
+                rest = []
+                break
+            else:
+                raise Fail(f"unexpected launcher argument '{v}'")
+        if p["kind"] is None:
+            raise Fail("launcher Exec without --url or --handler")
+        if p["kind"] == "handler" and not p["handler"]:
+            raise Fail("launcher --handler without a command")
+    elif base == "omarchy-launch-webapp":
+        p["kind"] = "url"
+    elif base.startswith("omarchy-webapp-handler"):
+        p["kind"] = "handler"
+        p["handler"] = [t[0] for t in toks]
+        rest = []
+    else:
+        raise Fail(f"not a launch form this tool knows: {base}")
+
+    if p["kind"] == "url":
+        if not rest:
+            raise Fail("no URL in Exec")
+        p["urlRaw"], p["url"] = rest[0]
+        for raw, val in rest[1:]:
+            if val.startswith("--profile-directory="):
+                p["profile"] = val.split("=", 1)[1]   # last one wins, all are dropped
+            else:
+                p["extras"].append(raw)
+    return p
+
+
+def build_exec(p, browser, profile):
+    if p["kind"] == "url":
+        if not browser:
+            parts = ["omarchy-launch-webapp", p["urlRaw"]] + p["extras"]
+            if profile:
+                parts.append(exec_quote(f"--profile-directory={profile}", always=True))
+        else:
+            parts = [exec_quote(LAUNCHER), "--browser", browser]
+            if profile:
+                parts += ["--profile", exec_quote(profile, always=" " in profile)]
+            parts += ["--url", p["urlRaw"]] + p["extras"]
+    else:
+        if not browser and not profile:
+            parts = list(p["handler"])
+        else:
+            parts = [exec_quote(LAUNCHER)]
+            if browser:
+                parts += ["--browser", browser]
+            if profile:
+                parts += ["--profile", exec_quote(profile, always=" " in profile)]
+            parts += ["--handler"] + p["handler"]
+    return " ".join(parts)
+
+
+def window_class(url, profile, prefix="chrome"):
+    """Port of omarchy-webapp-window-class, with the real profile and browser."""
+    address = url.split("://", 1)[1] if "://" in url else url
+    address = re.split(r"[?#]", address, maxsplit=1)[0]
+    host = address.split("/", 1)[0]
+    path = address[len(host):]
+    host = host.rsplit("@", 1)[-1].split(":", 1)[0]
+    prof = (profile or "Default").replace(" ", "_")
+    return f"{prefix}-{host.lower()}_{path or '/'}-{prof}".replace("/", "_")
+
+
+def entry_lines(text):
+    """Line indexes of the [Desktop Entry] group: (start, end) exclusive."""
+    lines = text.splitlines(keepends=True)
+    start = end = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if s == "[Desktop Entry]":
+                start = i + 1
+            elif start is not None and end is None:
+                end = i
+    if start is None:
+        raise Fail("no [Desktop Entry] group")
+    return lines, start, end if end is not None else len(lines)
+
+
+def read_key(lines, start, end, key):
+    for i in range(start, end):
+        if lines[i].startswith(key + "="):
+            return i, file_unescape(lines[i][len(key) + 1:].rstrip("\r\n"))
+    return None, None
+
+
+def rewrite(text, browser, profile, effective_browser):
+    """Return text with only Exec= and StartupWMClass= changed."""
+    lines, start, end = entry_lines(text)
+    ei, exec_value = read_key(lines, start, end, "Exec")
+    if ei is None:
+        raise Fail("no Exec=")
+    p = parse_exec(exec_value)
+    nl = "\n"
+    lines[ei] = "Exec=" + file_escape(build_exec(p, browser, profile)) + nl
+
+    ci, _ = read_key(lines, start, end, "StartupWMClass")
+    if p["kind"] == "url":
+        info = browser_info(browser or effective_browser) or browser_info("chromium.desktop")
+        cls = "StartupWMClass=" + file_escape(window_class(p["url"], profile, info["classPrefix"])) + nl
+        if ci is not None:
+            lines[ci] = cls
+        else:
+            at = end
+            while at > start and lines[at - 1].strip() == "":
+                at -= 1
+            if at > 0 and not lines[at - 1].endswith("\n"):
+                lines[at - 1] += "\n"
+            lines.insert(at, cls)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    return "".join(lines)
+
+
+# ------------------------------------------------------------- the apps
+
+def scan_apps():
+    apps = []
+    if not os.path.isdir(APPS_DIR):
+        return apps
+    for root, _dirs, files in os.walk(APPS_DIR):
+        for f in sorted(files):
+            if not f.endswith(".desktop"):
+                continue
+            path = os.path.join(root, f)
+            if os.path.islink(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if not any(WEBAPP_EXEC_RE.match(line) for line in text.splitlines()):
+                continue
+            app = {"name": f[:-8], "file": path, "url": "", "kind": None, "browser": "", "profile": "",
+                   "windowClass": None, "error": None, "text": text}
+            try:
+                lines, start, end = entry_lines(text)
+                _, display = read_key(lines, start, end, "Name")
+                app["displayName"] = display or app["name"]
+                _, exec_value = read_key(lines, start, end, "Exec")
+                _, app["windowClass"] = read_key(lines, start, end, "StartupWMClass")
+                p = parse_exec(exec_value or "")
+                app.update(kind=p["kind"], browser=p["browser"], profile=p["profile"], url=p["url"])
+                if p["kind"] == "handler":
+                    app["url"] = os.path.basename(split_exec(p["handler"][0])[0][1])
+            except Fail as e:
+                app["error"] = str(e)
+            apps.append(app)
+    apps.sort(key=lambda a: a["name"].lower())
+    return apps
+
+
+def find_app(apps, name):
+    for test in (lambda a: a["name"] == name, lambda a: a["name"].lower() == name.lower(),
+                 lambda a: a.get("displayName", "").lower() == name.lower()):
+        hits = [a for a in apps if test(a)]
+        if len(hits) == 1:
+            return hits[0]
+    raise Fail(f"no web app named '{name}' (see: omarchy-webapp-switchboard list)")
+
+
+# --------------------------------------------------------------- config
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {"version": 1, "apps": {}}
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read {CONFIG_PATH}: {e}")
+    apps = data.get("apps") if isinstance(data, dict) else None
+    clean = {}
+    for name, entry in (apps or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        b = entry.get("browser") or ""
+        pr = entry.get("profile") or ""
+        if (b and not DESKTOP_ID_RE.match(b)) or (pr and not PROFILE_RE.match(pr)):
+            print(f"warning: ignoring invalid config entry for '{name}'", file=sys.stderr)
+            continue
+        clean[name] = {k: v for k, v in (("browser", b), ("profile", pr)) if v}
+    return {"version": 1, "apps": clean}
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    cfg = {"version": 1, "apps": dict(sorted(cfg["apps"].items(), key=lambda kv: kv[0].lower()))}
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CONFIG_PATH), prefix=".webapp-switchboard.", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def wanted(cfg, app):
+    entry = cfg["apps"].get(app["name"])
+    if entry is None:
+        return None
+    return entry.get("browser", ""), entry.get("profile", "")
+
+
+def expected_text(app, browser, profile, effective):
+    return rewrite(app["text"], browser, profile, effective)
+
+
+def status(app, cfg, effective):
+    if app["error"]:
+        return "unsupported"
+    w = wanted(cfg, app)
+    if w is None:
+        return "unmanaged" if (app["browser"] or app["profile"]) else ""
+    try:
+        return "" if expected_text(app, *w, effective) == app["text"] else "drift"
+    except Fail:
+        return "unsupported"
+
+
+# --------------------------------------------------------------- writing
+
+_backup_stamp = None
+
+
+def backup(path):
+    global _backup_stamp
+    if _backup_stamp is None:
+        _backup_stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest_dir = os.path.join(BACKUP_DIR, _backup_stamp)
+    os.makedirs(dest_dir, exist_ok=True)
+    shutil.copy2(path, os.path.join(dest_dir, os.path.basename(path)))
+    try:
+        stamps = sorted(os.listdir(BACKUP_DIR))
+        for old in stamps[:-KEEP_BACKUPS]:
+            shutil.rmtree(os.path.join(BACKUP_DIR, old), ignore_errors=True)
+    except OSError:
+        pass
+    return dest_dir
+
+
+def write_file(path, text):
+    mode = os.stat(path).st_mode & 0o7777
+    # The temp name doesn't end in .desktop, so a launcher never sees it.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".switchboard.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def update_database():
+    if os.environ.get("WEBAPP_SWITCHBOARD_NO_UPDATE_DB"):
+        return
+    try:
+        subprocess.run(["update-desktop-database", APPS_DIR], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def show_diff(app, new):
+    rel = os.path.relpath(app["file"], APPS_DIR)
+    sys.stdout.writelines(difflib.unified_diff(app["text"].splitlines(True), new.splitlines(True),
+                                               f"a/{rel}", f"b/{rel}"))
+
+
+def apply(changes, dry_run, quiet=False):
+    """changes: [(app, new_text)]. Returns number written."""
+    written = 0
+    for app, new in changes:
+        if new == app["text"]:
+            continue
+        if dry_run:
+            show_diff(app, new)
+            continue
+        where = backup(app["file"])
+        write_file(app["file"], new)
+        written += 1
+        if not quiet:
+            print(f"updated {app['name']}  (backup in {where})")
+    if written:
+        update_database()
+    return written
+
+
+# ------------------------------------------------------------- commands
+
+def describe(browser, profile, effective):
+    info = browser_info(browser or effective)
+    bname = info["name"] if info else (browser or effective)
+    names = dict(profiles(browser or effective))
+    return ("default" if not browser else bname), bname, names.get(profile, "")
+
+
+def cmd_list(args):
+    cfg = load_config()
+    effective = default_webapp_browser()
+    apps = scan_apps()
+    rows = []
+    for a in apps:
+        st = status(a, cfg, effective)
+        _, bname, pname = describe(a["browser"], a["profile"], effective)
+        w = wanted(cfg, a)
+        rows.append({
+            "name": a["name"], "displayName": a.get("displayName", a["name"]), "file": a["file"],
+            "kind": a["kind"], "url": a["url"], "browser": a["browser"], "browserName": bname,
+            "profile": a["profile"], "profileName": pname, "windowClass": a["windowClass"],
+            "configured": None if w is None else {"browser": w[0], "profile": w[1]},
+            "status": st, "error": a["error"],
+        })
+    if args.json:
+        browsers = []
+        for b in installed_browsers():
+            browsers.append({"id": b["id"], "name": b["name"],
+                             "profiles": [{"dir": f, "name": n} for f, n in profiles(b["id"])]})
+        info = browser_info(effective)
+        json.dump({"apps": rows, "browsers": browsers, "defaultBrowser": effective,
+                   "defaultBrowserName": info["name"] if info else effective,
+                   "config": CONFIG_PATH}, sys.stdout, indent=2)
+        print()
+        return 0
+
+    w_name = max([len(r["name"]) for r in rows] + [3])
+    for r in rows:
+        browser = r["browserName"] if r["browser"] else f"default ({r['browserName']})"
+        if r["profile"]:
+            profile = f"{r['profile']} ({r['profileName']})" if r["profileName"] and r["profileName"] != r["profile"] else r["profile"]
+        else:
+            profile = "-"
+        flag = {"drift": "  [drift: run reapply]", "unmanaged": "  [not in config]",
+                "unsupported": f"  [unsupported: {r['error']}]"}.get(r["status"], "")
+        print(f"{r['name']:<{w_name}}  {browser:<20}  {profile:<22}  {r['url']}{flag}")
+    return 0
+
+
+def cmd_profiles(args):
+    effective = default_webapp_browser()
+    b = resolve_browser(args.browser) if args.browser else ""
+    b = b or effective
+    plist = profiles(b)
+    if args.json:
+        json.dump([{"dir": f, "name": n} for f, n in plist], sys.stdout, indent=2)
+        print()
+        return 0
+    print(f"{browser_info(b)['name']} ({browser_info(b)['configDir']})")
+    for f, n in plist:
+        print(f"  {f:<12} {n}")
+    return 0
+
+
+def cmd_browsers(args):
+    effective = default_webapp_browser()
+    for b in installed_browsers():
+        mark = "  (Omarchy web app default)" if b["id"] == effective else ""
+        print(f"{b['short']:<12} {b['id']:<26} {b['name']}{mark}")
+    return 0
+
+
+def cmd_set(args):
+    if args.browser is None and args.profile is None:
+        raise Fail("set needs --browser and/or --profile")
+    cfg = load_config()
+    effective = default_webapp_browser()
+    app = find_app(scan_apps(), args.app)
+    if app["error"]:
+        raise Fail(f"{app['name']}: {app['error']}")
+    cur_b, cur_p = wanted(cfg, app) or (app["browser"], app["profile"])
+    browser = resolve_browser(args.browser) if args.browser is not None else cur_b
+    if args.profile is not None:
+        profile = resolve_profile(args.profile, browser)
+    else:
+        profile = cur_p
+        if profile and profile not in dict(profiles(browser or effective)):
+            raise Fail(f"profile '{profile}' doesn't exist in {browser_info(browser or effective)['name']}; pass --profile too")
+    new = expected_text(app, browser, profile, effective)
+    if not args.dry_run:
+        if browser or profile:
+            cfg["apps"][app["name"]] = {k: v for k, v in (("browser", browser), ("profile", profile)) if v}
+        else:
+            cfg["apps"].pop(app["name"], None)
+        save_config(cfg)
+    if apply([(app, new)], args.dry_run) == 0 and not args.dry_run:
+        print(f"{app['name']} already set")
+    return 0
+
+
+def cmd_clear(args):
+    cfg = load_config()
+    effective = default_webapp_browser()
+    app = find_app(scan_apps(), args.app)
+    if app["error"]:
+        raise Fail(f"{app['name']}: {app['error']}")
+    new = expected_text(app, "", "", effective)
+    if not args.dry_run:
+        cfg["apps"].pop(app["name"], None)
+        save_config(cfg)
+    if apply([(app, new)], args.dry_run) == 0 and not args.dry_run:
+        print(f"{app['name']} already uses Omarchy's defaults")
+    return 0
+
+
+def cmd_reapply(args):
+    cfg = load_config()
+    effective = default_webapp_browser()
+    apps = {a["name"]: a for a in scan_apps()}
+    changes, missing = [], []
+    for name, entry in cfg["apps"].items():
+        a = apps.get(name)
+        if a is None:
+            missing.append(name)
+            continue
+        if a["error"]:
+            print(f"skipped {name}: {a['error']}", file=sys.stderr)
+            continue
+        changes.append((a, expected_text(a, entry.get("browser", ""), entry.get("profile", ""), effective)))
+    for name in missing:
+        print(f"skipped {name}: no web app with that name any more", file=sys.stderr)
+    n = apply(changes, args.dry_run)
+    if not args.dry_run:
+        print(f"reapplied: {n} changed, {len(changes) - n} already in line")
+    return 0
+
+
+def cmd_import(args):
+    """Record the current desktop files' settings as the config."""
+    cfg = load_config()
+    added = 0
+    for a in scan_apps():
+        if a["error"] or not (a["browser"] or a["profile"]):
+            continue
+        if a["name"] in cfg["apps"] and not args.force:
+            continue
+        cfg["apps"][a["name"]] = {k: v for k, v in (("browser", a["browser"]), ("profile", a["profile"])) if v}
+        added += 1
+        print(f"imported {a['name']}: {cfg['apps'][a['name']]}")
+    if not args.dry_run:
+        save_config(cfg)
+        print(f"{added} imported into {CONFIG_PATH}")
+    return 0
+
+
+def cmd_window_class(args):
+    info = browser_info(resolve_browser(args.browser) or default_webapp_browser()) if args.browser else browser_info("chromium.desktop")
+    print(window_class(args.url, args.profile or "", info["classPrefix"]))
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="omarchy-webapp-switchboard",
+                                 description="Choose the browser and profile each Omarchy web app opens in.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("list", help="every web app with its URL, browser and profile")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("set", help="set an app's browser and/or profile")
+    s.add_argument("app")
+    s.add_argument("--browser", help="chromium, brave, ... or 'default' for Omarchy's web app browser")
+    s.add_argument("--profile", help="profile folder (Profile 5) or display name; 'none' to unset")
+    s.add_argument("--dry-run", action="store_true", help="show the diff, change nothing")
+    s.set_defaults(fn=cmd_set)
+
+    s = sub.add_parser("clear", help="back to Omarchy's default browser and profile")
+    s.add_argument("app")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_clear)
+
+    s = sub.add_parser("reapply", help="rewrite desktop files to match the config")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_reapply)
+
+    s = sub.add_parser("profiles", help="profiles of a browser (default: Omarchy's web app browser)")
+    s.add_argument("browser", nargs="?")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_profiles)
+
+    s = sub.add_parser("browsers", help="installed Chromium-based browsers")
+    s.set_defaults(fn=cmd_browsers)
+
+    s = sub.add_parser("import", help="save the desktop files' current settings as the config")
+    s.add_argument("--force", action="store_true", help="overwrite entries already in the config")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_import)
+
+    s = sub.add_parser("window-class", help="the window class a web app gets")
+    s.add_argument("url")
+    s.add_argument("--profile")
+    s.add_argument("--browser")
+    s.set_defaults(fn=cmd_window_class)
+
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args)
+    except Fail as e:
+        print(f"omarchy-webapp-switchboard: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

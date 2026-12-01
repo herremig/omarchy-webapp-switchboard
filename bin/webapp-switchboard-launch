@@ -1,0 +1,81 @@
+#!/bin/bash
+
+# Launch a web app in a chosen Chromium-based browser and profile.
+#
+#   webapp-switchboard-launch [--browser <desktop-id>] [--profile <dir>] --url <url> [browser-args...]
+#   webapp-switchboard-launch [--browser <desktop-id>] [--profile <dir>] --handler <command> [args...]
+#
+# --url does what omarchy-launch-webapp does (hand the command line to the
+# running browser, else start it with uwsm-app), but in the browser given rather
+# than the default one. Without --browser it just calls omarchy-launch-webapp.
+#
+# --handler runs a handler such as omarchy-webapp-handler-hey with this
+# plugin's shim first on PATH, so the handler keeps translating mailto: and
+# zoommtg: links while its omarchy-launch-webapp call lands back here with the
+# browser and profile.
+
+browser="" profile="" mode=""
+while (($#)); do
+  case $1 in
+  --browser) browser=${2:-}; shift 2 || exit 2 ;;
+  --profile) profile=${2:-}; shift 2 || exit 2 ;;
+  --url) mode=url; shift; break ;;
+  --handler) mode=handler; shift; break ;;
+  *) echo "webapp-switchboard-launch: unexpected argument '$1'" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z $mode || $# -eq 0 ]]; then
+  echo "Usage: webapp-switchboard-launch [--browser <desktop-id>] [--profile <dir>] (--url <url> | --handler <command>) [args...]" >&2
+  exit 2
+fi
+
+if [[ -n $browser && ! $browser =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.desktop$ ]]; then
+  echo "webapp-switchboard-launch: invalid browser id '$browser'" >&2
+  exit 2
+fi
+
+here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+
+if [[ $mode == handler ]]; then
+  export WEBAPP_SWITCHBOARD_BROWSER=$browser WEBAPP_SWITCHBOARD_PROFILE=$profile
+  export PATH="$here/shim:$PATH"
+  exec "$@"
+fi
+
+url=$1
+shift
+args=("$@")
+[[ -n $profile ]] && args+=("--profile-directory=$profile")
+
+if [[ -z $browser ]]; then
+  exec omarchy-launch-webapp "$url" "${args[@]}"
+fi
+
+case $browser in
+chromium* | google-chrome* | brave* | microsoft-edge* | opera* | vivaldi* | helium*) ;;
+*)
+  echo "webapp-switchboard-launch: '$browser' is not a Chromium-based browser" >&2
+  exit 2
+  ;;
+esac
+
+# Read Exec= from the data dirs the way omarchy-launch-webapp does.
+IFS=: read -ra data_dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+browser_exec=""
+for data_dir in "${data_dirs[@]}"; do
+  entry="$data_dir/applications/$browser"
+  [[ -f $entry ]] || continue
+  browser_exec=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "$entry" | head -1)
+  break
+done
+
+if [[ -z $browser_exec ]] || ! command -v "$browser_exec" >/dev/null; then
+  echo "webapp-switchboard-launch: $browser is not installed; falling back to Omarchy's web app browser" >&2
+  omarchy-notification-send -g 󰖟 "Web app browser missing" "$browser is not installed, opening in the default browser" 2>/dev/null
+  exec omarchy-launch-webapp "$url" "${args[@]}"
+fi
+
+if ! omarchy-cmd-browser-handoff "$browser_exec" --app="$url" "${args[@]}"; then
+  exec setsid uwsm-app -- $browser_exec --app="$url" "${args[@]}"
+fi

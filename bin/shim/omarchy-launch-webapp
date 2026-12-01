@@ -1,0 +1,20 @@
+#!/bin/bash
+
+# Stand-in for omarchy-launch-webapp while a web app handler (HEY, Zoom) runs
+# under webapp-switchboard-launch --handler. Adds the chosen browser and profile
+# and hands over to the launcher, taking this directory off PATH first so the
+# real omarchy-launch-webapp is found from then on.
+
+shim_dir=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+
+path=":$PATH:"
+path=${path//:$shim_dir:/:}
+path=${path#:}
+export PATH=${path%:}
+
+args=()
+[[ -n ${WEBAPP_SWITCHBOARD_BROWSER:-} ]] && args+=(--browser "$WEBAPP_SWITCHBOARD_BROWSER")
+[[ -n ${WEBAPP_SWITCHBOARD_PROFILE:-} ]] && args+=(--profile "$WEBAPP_SWITCHBOARD_PROFILE")
+unset WEBAPP_SWITCHBOARD_BROWSER WEBAPP_SWITCHBOARD_PROFILE
+
+exec "$shim_dir/../webapp-switchboard-launch" "${args[@]}" --url "$@"

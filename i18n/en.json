@@ -1,0 +1,23 @@
+{
+  "panel.title": "Webapp Switchboard",
+  "column.app": "Web app",
+  "column.browser": "Browser",
+  "column.profile": "Profile",
+  "browser.default": "Default",
+  "column.browserDefault": "Browser · default %1",
+  "profile.none": "Not set",
+  "profile.label": "%1 · %2",
+  "status.apps": { "one": "%1 web app", "other": "%1 web apps" },
+  "status.custom": { "one": "%1 customised", "other": "%1 customised" },
+  "status.drift": { "one": "%1 setting was undone by a reinstall", "other": "%1 settings were undone by a reinstall" },
+  "status.applying": "Applying…",
+  "status.failed": "Couldn't read your web apps",
+  "row.drift": "Desktop file no longer matches your setting",
+  "row.unsupported": "Not editable: %1",
+  "row.handler": "Opens through %1",
+  "empty": "No Omarchy web apps found in ~/.local/share/applications.",
+  "action.refresh": "Refresh",
+  "action.reapply": { "one": "Reapply %1", "other": "Reapply %1" },
+  "footer.note": "Changes apply at once. Each desktop file is backed up first.",
+  "footer.drift": "Reinstalling a web app rewrites its launcher. Reapply restores your browser and profile."
+}
