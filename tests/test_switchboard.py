@@ -221,7 +221,27 @@ class Cli(unittest.TestCase):
                         PATH=f"{self.stub}:/usr/bin:/bin",
                         XDG_CONFIG_HOME=cfg, XDG_DATA_HOME=os.path.join(t, "data"),
                         XDG_DATA_DIRS=os.path.join(t, "sys"), XDG_STATE_HOME=os.path.join(t, "state"),
-                        WEBAPP_SWITCHBOARD_NO_UPDATE_DB="1")
+                        WEBAPP_SWITCHBOARD_NO_UPDATE_DB="1", WEBAPP_SWITCHBOARD_NO_RELOAD="1",
+                        WEBAPP_SWITCHBOARD_DEFAULT_BINDINGS_DIR=os.path.join(t, "default-bindings"))
+        self.env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        os.makedirs(os.path.join(t, "default-bindings"))
+        # The shape of Omarchy's default/hypr/bindings/applications.lua.
+        self.write(os.path.join(t, "default-bindings", "applications.lua"), textwrap.dedent("""\
+            o.bind("SUPER + SHIFT + N", "Editor", { omarchy = "editor" })
+            if o.preinstalled_bindings_enabled() then
+              o.bind("SUPER + SHIFT + A", "ChatGPT", { webapp = "https://chatgpt.com" })
+              o.bind("SUPER + SHIFT + E", "Email", { webapp = "https://app.hey.com" })
+              o.bind("SUPER + SHIFT + ALT + E", "New email", { webapp = "https://app.hey.com/messages/new?display=standalone&new_window=true" })
+              o.bind("SUPER + SHIFT + ALT + G", "WhatsApp", { webapp = "https://web.whatsapp.com/", focus = true })
+              o.bind("SUPER + SHIFT + X", "X", { webapp = "https://x.com/" })
+              o.bind("SUPER + SHIFT + ALT + X", "X Post", { webapp = "https://x.com/compose/post" })
+              -- o.bind("SUPER + SHIFT + W", "Word", { webapp = "https://word.cloud.microsoft/" })
+            end
+            """))
+        self.write(os.path.join(self.stub, "omarchy-launch-or-focus"),
+                   f'#!/bin/bash\necho "omarchy-launch-or-focus [$1]" >>"{self.log}"\nLAUNCH_COMMAND="$2"\neval exec $LAUNCH_COMMAND\n', 0o755)
+        self.hypr = os.path.join(cfg, "hypr")
+        self.bindings = os.path.join(self.hypr, "webapp-switchboard.lua")
         self.config = os.path.join(cfg, "omarchy", "webapp-switchboard.json")
         self.write(os.path.join(self.apps, "X.desktop"),
                    desktop('omarchy-launch-webapp https://x.com/ "--profile-directory=Profile 5"', "chrome-x.com__-Profile_5"))
@@ -230,6 +250,8 @@ class Cli(unittest.TestCase):
         self.write(os.path.join(self.apps, "HEY.desktop"),
                    desktop("omarchy-webapp-handler-hey %u", None, extra="MimeType=x-scheme-handler/mailto\n"))
         self.write(os.path.join(self.apps, "Files.desktop"), "[Desktop Entry]\nName=Files\nExec=nautilus\n")
+        self.write(os.path.join(self.apps, "WhatsApp.desktop"),
+                   desktop('omarchy-launch-webapp https://web.whatsapp.com/', "chrome-web.whatsapp.com__-Default"))
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -254,7 +276,7 @@ class Cli(unittest.TestCase):
 
     def test_list_finds_only_webapps(self):
         apps = self.listing()
-        self.assertEqual(sorted(apps), ["HEY", "Word", "X"])
+        self.assertEqual(sorted(apps), ["HEY", "WhatsApp", "Word", "X"])
         self.assertEqual((apps["X"]["profile"], apps["X"]["profileName"], apps["X"]["status"]), ("Profile 5", "miguel", "unmanaged"))
         self.assertEqual(apps["HEY"]["kind"], "handler")
         self.assertEqual(apps["X"]["desktopId"], "X.desktop")
@@ -329,6 +351,105 @@ class Cli(unittest.TestCase):
         self.run_cli("set", "Word", "--profile", "Profile 2")
         self.assertEqual(os.stat(os.path.join(self.apps, "Word.desktop")).st_mode & 0o777, 0o755)
         self.assertEqual([f for f in os.listdir(self.apps) if not f.endswith(".desktop")], [])
+
+    # ---- key bindings
+
+    def rebinds(self, enabled=True):
+        """Run the generated file the way Hyprland would, with a stand-in o."""
+        lua = shutil.which("lua") or shutil.which("luajit")
+        if not lua:
+            self.skipTest("no lua interpreter")
+        harness = os.path.join(self.tmp, "harness.lua")
+        self.write(harness, textwrap.dedent(f"""\
+            o = {{}}
+            function o.preinstalled_bindings_enabled() return {"true" if enabled else "false"} end
+            function o.rebind(keys, description, command) print(keys .. "\\t" .. description .. "\\t" .. command) end
+            dofile(arg[1])
+            """))
+        r = subprocess.run([lua, harness, self.bindings], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {line.split("\t")[1]: (line.split("\t")[0], line.split("\t")[2]) for line in r.stdout.splitlines()}
+
+    def press(self, command):
+        open(self.log, "w").close()
+        subprocess.run(["bash", "-c", command], env=self.env, check=True)
+        with open(self.log) as fh:
+            return fh.read()
+
+    def test_bindings_are_opt_in(self):
+        self.run_cli("set", "X", "--profile", "Profile 5")
+        self.assertFalse(os.path.exists(self.bindings))
+        r = self.run_cli("bindings")
+        self.assertTrue(os.path.exists(self.bindings))
+        self.assertIn('pcall(dofile, os.getenv("HOME") .. "/.config/hypr/webapp-switchboard.lua")', r.stdout)
+        self.assertIn("first line", r.stdout)
+        # Once bindings.lua loads it, the hint goes away.
+        self.write(os.path.join(self.hypr, "bindings.lua"),
+                   'pcall(dofile, os.getenv("HOME") .. "/.config/hypr/webapp-switchboard.lua")\n-- o.bind(...)\n')
+        self.assertNotIn("first line", self.run_cli("bindings").stdout)
+
+    def test_bindings_follow_settings(self):
+        self.run_cli("set", "X", "--profile", "Profile 5")
+        self.run_cli("set", "WhatsApp", "--profile", "Profile 2")
+        self.run_cli("bindings")
+        binds = self.rebinds()
+        # Only bindings whose site has a configured app; ChatGPT, Email and the
+        # commented-out Word binding are left to Omarchy.
+        self.assertEqual(sorted(binds), ["WhatsApp", "X", "X Post"])
+        self.assertEqual(binds["X"][0], "SUPER + SHIFT + X")
+        self.assertEqual(self.press(binds["X"][1]), "omarchy-launch-webapp [https://x.com/] [--profile-directory=Profile 5]\n")
+        self.assertEqual(self.press(binds["X Post"][1]),
+                         "omarchy-launch-webapp [https://x.com/compose/post] [--profile-directory=Profile 5]\n")
+        # launch-or-focus evals its launch command; the profile must survive that.
+        self.assertEqual(self.press(binds["WhatsApp"][1]),
+                         "omarchy-launch-or-focus [WhatsApp]\n"
+                         "omarchy-launch-webapp [https://web.whatsapp.com/] [--profile-directory=Profile 2]\n")
+        self.assertEqual(self.rebinds(enabled=False), {})
+
+    def test_bindings_kept_in_line_and_dry_run(self):
+        self.run_cli("bindings")
+        self.assertEqual(self.rebinds(), {})
+        r = self.run_cli("set", "HEY", "--profile", "Profile 5", "--dry-run")
+        self.assertIn('+o.rebind("SUPER + SHIFT + E", "Email"', r.stdout)
+        self.assertEqual(self.rebinds(), {})
+        self.run_cli("set", "HEY", "--profile", "Profile 5")
+        binds = self.rebinds()
+        self.assertEqual(sorted(binds), ["Email", "New email"])
+        self.assertEqual(self.press(binds["New email"][1]),
+                         "omarchy-launch-webapp [https://app.hey.com/messages/new?display=standalone&new_window=true] [--profile-directory=Profile 5]\n")
+        self.run_cli("set", "HEY", "--browser", "brave", "--profile", "Work")
+        self.assertEqual(self.press(self.rebinds()["Email"][1]),
+                         "omarchy-cmd-browser-handoff [brave] [--app=https://app.hey.com] [--profile-directory=Profile 1]\n")
+        self.run_cli("clear", "HEY")
+        self.assertEqual(self.rebinds(), {})
+
+    def test_bindings_ambiguous_site_left_alone(self):
+        self.write(os.path.join(self.apps, "X Compose.desktop"),
+                   desktop('omarchy-launch-webapp https://x.com/compose/post', "chrome-x.com_compose_post-Default"))
+        self.run_cli("set", "X", "--profile", "Profile 5")
+        self.run_cli("set", "X Compose", "--profile", "Profile 2")
+        self.run_cli("bindings")
+        binds = self.rebinds()
+        # Each exact URL goes to its own app.
+        self.assertIn("Profile 5", binds["X"][1])
+        self.assertIn("Profile 2", binds["X Post"][1])
+        self.run_cli("clear", "X Compose")
+        self.write(os.path.join(self.apps, "X Home.desktop"),
+                   desktop('omarchy-launch-webapp https://x.com/home', "chrome-x.com_home-Default"))
+        self.run_cli("set", "X Home", "--profile", "Profile 2")
+        binds = self.rebinds()
+        self.assertIn("Profile 5", binds["X"][1])          # exact match wins
+        self.assertNotIn("X Post", binds)                  # two apps, two settings: left alone
+        with open(self.bindings) as fh:
+            self.assertIn("-- SUPER + SHIFT + ALT + X (X Post) left as is", fh.read())
+
+    def test_bindings_remove(self):
+        self.run_cli("set", "X", "--profile", "Profile 5")
+        self.run_cli("bindings")
+        self.run_cli("bindings", "--remove")
+        self.assertFalse(os.path.exists(self.bindings))
+        self.run_cli("set", "X", "--profile", "Profile 2")
+        self.assertFalse(os.path.exists(self.bindings))
 
     # ---- launcher
 

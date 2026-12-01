@@ -56,6 +56,7 @@ omarchy-webapp-switchboard reapply [--dry-run]      make the desktop files match
 omarchy-webapp-switchboard profiles [browser]       profiles of a browser
 omarchy-webapp-switchboard browsers                 installed Chromium-based browsers
 omarchy-webapp-switchboard import [--force]         save the desktop files' current settings as the config
+omarchy-webapp-switchboard bindings [--dry-run|--remove]  make the web app key bindings follow your settings
 omarchy-webapp-switchboard window-class <url> [--profile <p>] [--browser <b>]
 ```
 
@@ -104,6 +105,54 @@ adds your browser and profile and hands back to the real launcher:
 ```
 Exec=/home/you/.config/omarchy/plugins/herremig.webapp-switchboard/bin/webapp-switchboard-launch --profile "Profile 5" --handler omarchy-webapp-handler-hey %u
 ```
+
+### Key bindings
+
+Omarchy's default web app key bindings, such as `SUPER+SHIFT+X` for X or
+`SUPER+SHIFT+ALT+G` for WhatsApp, run `omarchy-launch-webapp <url>` directly and
+never read a desktop file. Out of the box they open in the default browser and
+profile, whatever you picked here.
+
+To make them follow the switchboard too, opt in once:
+
+```bash
+omarchy-webapp-switchboard bindings
+```
+
+This writes `~/.config/hypr/webapp-switchboard.lua`, a generated file of
+`o.rebind` lines, and prints the one line to put at the **top** of your own
+`~/.config/hypr/bindings.lua`:
+
+```lua
+pcall(dofile, os.getenv("HOME") .. "/.config/hypr/webapp-switchboard.lua")
+```
+
+The plugin never edits `bindings.lua` or anything in Omarchy itself; adding
+that line is your choice. Then, for example:
+
+```lua
+o.rebind("SUPER + SHIFT + X", "X", "omarchy-launch-webapp https://x.com/ '--profile-directory=Profile 5'")
+```
+
+- A binding is overridden only when its site belongs to an app you've
+  configured: X Post follows X, HEY's Email and New email follow HEY. Bindings
+  for sites with no configured app (ChatGPT, Grok, ...) are left to Omarchy.
+  If two configured apps share a site with different settings, the one with the
+  exact URL wins; otherwise the binding is left alone and the file says why.
+- Launch-or-focus bindings (WhatsApp, Google Messages, ...) keep focusing an open
+  window and only change what they launch.
+- Once the file exists, `set`, `clear`, `reapply` and `import` keep it up to
+  date and reload Hyprland, and `--dry-run` shows its diff too.
+- It's loaded before your own bindings, so anything you rebind yourself further
+  down `bindings.lua` still wins. It does nothing when
+  `omarchy_preinstalled_bindings = false`.
+- `pcall` means a missing file is ignored, so removing the plugin can't break
+  your Hyprland config.
+- New default bindings from an Omarchy update are picked up the next time a
+  setting changes or you run `bindings` again.
+
+To go back to Omarchy's bindings: `omarchy-webapp-switchboard bindings --remove`,
+then delete the line from `bindings.lua`.
 
 ### Window class
 
@@ -175,7 +224,9 @@ Everything runs in temp directories with stub browsers and stub Omarchy
 commands: desktop-file rewriting (quoted and unquoted URLs, profiles with
 spaces, `Default`, clearing, duplicate flags, handler apps, escapes, action
 groups), window-class parity with `omarchy-webapp-window-class`, the CLI end to
-end (import, set by name, ambiguity, dry run, backups, drift and reapply) and the
+end (import, set by name, ambiguity, dry run, backups, drift and reapply), the
+generated key bindings (run through a Lua interpreter, then each command run
+through the shell the way Hyprland and `omarchy-launch-or-focus` would) and the
 launcher and shim.
 
 ## Remove
@@ -184,6 +235,9 @@ Run `omarchy-webapp-switchboard clear` for any app set to a non-default browser
 or a handler app with a profile (their `Exec=` points into this folder), then
 `omarchy plugin remove herremig.webapp-switchboard`. Profile-only apps keep
 working without the plugin.
+
+If you turned on the key bindings, run `omarchy-webapp-switchboard bindings --remove`
+first and delete its line from `~/.config/hypr/bindings.lua`.
 
 ## License
 

@@ -35,6 +35,16 @@ APPS_DIR = os.environ.get("WEBAPP_SWITCHBOARD_APPS_DIR") or os.path.join(XDG_DAT
 CONFIG_PATH = os.environ.get("WEBAPP_SWITCHBOARD_CONFIG") or os.path.join(XDG_CONFIG, "omarchy", "webapp-switchboard.json")
 BACKUP_DIR = os.environ.get("WEBAPP_SWITCHBOARD_BACKUP_DIR") or os.path.join(XDG_STATE, "omarchy", "webapp-switchboard", "backups")
 KEEP_BACKUPS = 30
+OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
+# Omarchy's default key bindings, read to find the web app ones.
+DEFAULT_BINDINGS_DIR = os.environ.get("WEBAPP_SWITCHBOARD_DEFAULT_BINDINGS_DIR") or os.path.join(OMARCHY_PATH, "default", "hypr", "bindings")
+HYPR_DIR = os.path.join(XDG_CONFIG, "hypr")
+# The generated overrides, and the user's bindings.lua that opts in to them.
+BINDINGS_PATH = os.environ.get("WEBAPP_SWITCHBOARD_BINDINGS") or os.path.join(HYPR_DIR, "webapp-switchboard.lua")
+USER_BINDINGS_PATH = os.environ.get("WEBAPP_SWITCHBOARD_USER_BINDINGS") or os.path.join(HYPR_DIR, "bindings.lua")
+BINDINGS_LOAD_LINE = 'pcall(dofile, os.getenv("HOME") .. "/.config/hypr/webapp-switchboard.lua")'
+# Handler apps open their own URL; these are the hosts they open.
+HANDLER_HOSTS = {"omarchy-webapp-handler-hey": "app.hey.com", "omarchy-webapp-handler-zoom": "app.zoom.us"}
 
 # desktop id, short name, label, config dir under XDG_CONFIG, window class prefix.
 # The prefix is what the browser puts in front of an --app window's class;
@@ -512,7 +522,7 @@ def backup(path):
 
 
 def write_file(path, text):
-    mode = os.stat(path).st_mode & 0o7777
+    mode = os.stat(path).st_mode & 0o7777 if os.path.exists(path) else 0o644
     # The temp name doesn't end in .desktop, so a launcher never sees it.
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".switchboard.", suffix=".tmp")
     try:
@@ -558,6 +568,164 @@ def apply(changes, dry_run, quiet=False):
     if written:
         update_database()
     return written
+
+
+# --------------------------------------------------------- key bindings
+#
+# Omarchy's default web app bindings run `omarchy-launch-webapp <url>` and
+# never read a desktop file. `bindings` writes ~/.config/hypr/webapp-switchboard.lua
+# with an o.rebind for each one whose URL belongs to a configured app. The user
+# opts in by loading it from the top of their own bindings.lua, so their own
+# rebinds further down still win. The file is only kept up to date once it exists.
+
+DEFAULT_BIND_RE = re.compile(
+    r'^\s*o\.bind\(\s*"([^"\\]+)"\s*,\s*"([^"\\]+)"\s*,\s*\{\s*webapp\s*=\s*"([^"\\]+)"\s*(,\s*focus\s*=\s*true\s*)?\}\s*\)')
+
+
+def default_webapp_bindings():
+    """[(keys, description, url, focus)] from Omarchy's default bindings."""
+    found = []
+    try:
+        names = sorted(f for f in os.listdir(DEFAULT_BINDINGS_DIR) if f.endswith(".lua"))
+    except OSError:
+        return found
+    for name in names:
+        try:
+            with open(os.path.join(DEFAULT_BINDINGS_DIR, name), encoding="utf-8") as fh:
+                for line in fh:
+                    m = DEFAULT_BIND_RE.match(line)
+                    if m:
+                        found.append((m.group(1), m.group(2), m.group(3), bool(m.group(4))))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return found
+
+
+def url_host(url):
+    address = url.split("://", 1)[1] if "://" in url else url
+    host = re.split(r"[/?#]", address, maxsplit=1)[0].rsplit("@", 1)[-1].split(":", 1)[0].lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def app_host(app):
+    if app["kind"] == "handler":
+        return HANDLER_HOSTS.get(app["url"], "")
+    return url_host(app["url"])
+
+
+def binding_app(url, candidates):
+    """The configured app a bound URL belongs to: same host, exact URL first."""
+    same = [a for a in candidates if app_host(a) == url_host(url)]
+    exact = [a for a in same if a["kind"] == "url" and a["url"].rstrip("/") == url.rstrip("/")]
+    if len(exact) == 1:
+        return exact[0], None
+    if len({a["setting"] for a in same}) == 1:
+        return same[0], None
+    if same:
+        return None, "apps " + ", ".join(a["name"] for a in same) + " share this site with different settings"
+    return None, None
+
+
+def shell_quote(value, inner=False):
+    """Quote one shell word. inner: prefer double quotes, for a command that is
+    itself quoted again (launch-or-focus evals its launch command)."""
+    if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", value):
+        return value
+    if inner and not re.search(r'["$`\\!]', value):
+        return f'"{value}"'
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def lua_string(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def binding_command(url, browser, profile, focus, description):
+    if browser:
+        parts = [LAUNCHER, "--browser", browser] + (["--profile", profile] if profile else []) + ["--url", url]
+    else:
+        parts = ["omarchy-launch-webapp", url] + ([f"--profile-directory={profile}"] if profile else [])
+    cmd = " ".join(shell_quote(p, inner=focus) for p in parts)
+    if focus:
+        # Same as Omarchy's own launch-or-focus web app binding: find the
+        # window by name, otherwise run the launch command.
+        cmd = f"omarchy-launch-or-focus {shell_quote(description)} {shell_quote(cmd)}"
+    return cmd
+
+
+def bindings_text(cfg, apps):
+    candidates = []
+    for a in apps:
+        w = wanted(cfg, a)
+        if w and (w[0] or w[1]) and not a["error"]:
+            candidates.append(dict(a, setting=w))
+    out = [
+        "-- Generated by Webapp Switchboard. Don't edit: it's rewritten whenever a setting changes.",
+        "-- It makes Omarchy's default web app key bindings open in the browser and profile",
+        "-- chosen in the switchboard. Load it from the top of ~/.config/hypr/bindings.lua:",
+        f"--   {BINDINGS_LOAD_LINE}",
+        "-- Your own bindings further down that file still win.",
+        "",
+        "if not o.preinstalled_bindings_enabled() then",
+        "  return",
+        "end",
+        "",
+    ]
+    for keys, description, url, focus in default_webapp_bindings():
+        app, why = binding_app(url, candidates)
+        if why:
+            out.append(f"-- {keys} ({description}) left as is: {why}")
+        if app is None:
+            continue
+        browser, profile = app["setting"]
+        cmd = binding_command(url, browser, profile, focus, description)
+        if description != app["name"]:
+            out.append(f"-- {description}: same setting as {app['name']}")
+        out.append(f"o.rebind({lua_string(keys)}, {lua_string(description)}, {lua_string(cmd)})")
+    return "\n".join(out) + "\n"
+
+
+def bindings_loaded():
+    try:
+        with open(USER_BINDINGS_PATH, encoding="utf-8") as fh:
+            return any("webapp-switchboard.lua" in line and not line.lstrip().startswith("--") for line in fh)
+    except OSError:
+        return False
+
+
+def reload_hyprland():
+    if os.environ.get("WEBAPP_SWITCHBOARD_NO_RELOAD") or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return
+    try:
+        subprocess.run(["hyprctl", "reload"], capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def sync_bindings(cfg, apps, dry_run, create=False, quiet=False):
+    """Rewrite the bindings file if it exists (or create is set). Returns True if it changed."""
+    exists = os.path.exists(BINDINGS_PATH)
+    if not exists and not create:
+        return False
+    old = ""
+    if exists:
+        with open(BINDINGS_PATH, encoding="utf-8") as fh:
+            old = fh.read()
+    new = bindings_text(cfg, apps)
+    if new == old:
+        return False
+    if dry_run:
+        rel = os.path.relpath(BINDINGS_PATH, XDG_CONFIG)
+        sys.stdout.writelines(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                                   "/dev/null" if not exists else f"a/{rel}", f"b/{rel}"))
+        return True
+    os.makedirs(os.path.dirname(BINDINGS_PATH), exist_ok=True)
+    write_file(BINDINGS_PATH, new)
+    if not quiet:
+        print(f"updated key bindings in {BINDINGS_PATH}")
+    if bindings_loaded():
+        reload_hyprland()
+    return True
 
 
 # ------------------------------------------------------------- commands
@@ -639,7 +807,8 @@ def cmd_set(args):
         raise Fail("set needs --browser and/or --profile")
     cfg = load_config()
     effective = default_webapp_browser()
-    app = find_app(scan_apps(), args.app)
+    apps = scan_apps()
+    app = find_app(apps, args.app)
     if app["error"]:
         raise Fail(f"{app['name']}: {app['error']}")
     cur_b, cur_p = wanted(cfg, app) or (app["browser"], app["profile"])
@@ -651,36 +820,40 @@ def cmd_set(args):
         if profile and profile not in dict(profiles(browser or effective)):
             raise Fail(f"profile '{profile}' doesn't exist in {browser_info(browser or effective)['name']}; pass --profile too")
     new = expected_text(app, browser, profile, effective)
+    if browser or profile:
+        cfg["apps"][app["name"]] = {k: v for k, v in (("browser", browser), ("profile", profile)) if v}
+    else:
+        cfg["apps"].pop(app["name"], None)
     if not args.dry_run:
-        if browser or profile:
-            cfg["apps"][app["name"]] = {k: v for k, v in (("browser", browser), ("profile", profile)) if v}
-        else:
-            cfg["apps"].pop(app["name"], None)
         save_config(cfg)
     if apply([(app, new)], args.dry_run) == 0 and not args.dry_run:
         print(f"{app['name']} already set")
+    sync_bindings(cfg, apps, args.dry_run)
     return 0
 
 
 def cmd_clear(args):
     cfg = load_config()
     effective = default_webapp_browser()
-    app = find_app(scan_apps(), args.app)
+    apps = scan_apps()
+    app = find_app(apps, args.app)
     if app["error"]:
         raise Fail(f"{app['name']}: {app['error']}")
     new = expected_text(app, "", "", effective)
+    cfg["apps"].pop(app["name"], None)
     if not args.dry_run:
-        cfg["apps"].pop(app["name"], None)
         save_config(cfg)
     if apply([(app, new)], args.dry_run) == 0 and not args.dry_run:
         print(f"{app['name']} already uses Omarchy's defaults")
+    sync_bindings(cfg, apps, args.dry_run)
     return 0
 
 
 def cmd_reapply(args):
     cfg = load_config()
     effective = default_webapp_browser()
-    apps = {a["name"]: a for a in scan_apps()}
+    scanned = scan_apps()
+    apps = {a["name"]: a for a in scanned}
     changes, missing = [], []
     for name, entry in cfg["apps"].items():
         a = apps.get(name)
@@ -696,6 +869,7 @@ def cmd_reapply(args):
     n = apply(changes, args.dry_run)
     if not args.dry_run:
         print(f"reapplied: {n} changed, {len(changes) - n} already in line")
+    sync_bindings(cfg, scanned, args.dry_run)
     return 0
 
 
@@ -703,7 +877,8 @@ def cmd_import(args):
     """Record the current desktop files' settings as the config."""
     cfg = load_config()
     added = 0
-    for a in scan_apps():
+    apps = scan_apps()
+    for a in apps:
         if a["error"] or not (a["browser"] or a["profile"]):
             continue
         if a["name"] in cfg["apps"] and not args.force:
@@ -714,6 +889,30 @@ def cmd_import(args):
     if not args.dry_run:
         save_config(cfg)
         print(f"{added} imported into {CONFIG_PATH}")
+    sync_bindings(cfg, apps, args.dry_run)
+    return 0
+
+
+def cmd_bindings(args):
+    if args.remove:
+        if not os.path.exists(BINDINGS_PATH):
+            print("no key binding overrides to remove")
+            return 0
+        if args.dry_run:
+            print(f"would remove {BINDINGS_PATH}")
+            return 0
+        os.unlink(BINDINGS_PATH)
+        print(f"removed {BINDINGS_PATH}; Omarchy's default web app key bindings are back")
+        if bindings_loaded():
+            reload_hyprland()
+            print(f"You can also delete this line from {USER_BINDINGS_PATH}:\n  {BINDINGS_LOAD_LINE}")
+        return 0
+    cfg = load_config()
+    changed = sync_bindings(cfg, scan_apps(), args.dry_run, create=True)
+    if not changed and not args.dry_run:
+        print(f"key bindings in {BINDINGS_PATH} already up to date")
+    if not bindings_loaded():
+        print(f"\nTo turn them on, add this as the first line of {USER_BINDINGS_PATH}:\n  {BINDINGS_LOAD_LINE}")
     return 0
 
 
@@ -760,6 +959,11 @@ def main(argv):
     s.add_argument("--force", action="store_true", help="overwrite entries already in the config")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_import)
+
+    s = sub.add_parser("bindings", help="make Omarchy's web app key bindings follow the switchboard")
+    s.add_argument("--dry-run", action="store_true", help="show the diff, change nothing")
+    s.add_argument("--remove", action="store_true", help="delete the overrides, back to Omarchy's bindings")
+    s.set_defaults(fn=cmd_bindings)
 
     s = sub.add_parser("window-class", help="the window class a web app gets")
     s.add_argument("url")
