@@ -443,6 +443,27 @@ class Cli(unittest.TestCase):
         with open(self.bindings) as fh:
             self.assertIn("-- SUPER + SHIFT + ALT + X (X Post) left as is", fh.read())
 
+    def test_list_shows_bindings_and_icons(self):
+        self.run_cli("set", "X", "--profile", "Profile 5")
+        data = json.loads(self.run_cli("list", "--json").stdout)
+        apps = {a["name"]: a for a in data["apps"]}
+        self.assertFalse(data["bindingsEnabled"])
+        self.assertEqual(apps["X"]["icon"], "example")
+        self.assertEqual([(b["keys"], b["description"], b["follows"]) for b in apps["X"]["bindings"]],
+                         [("SUPER + SHIFT + X", "X", False), ("SUPER + SHIFT + ALT + X", "X Post", False)])
+        # HEY's bindings are listed even though HEY has no setting.
+        self.assertEqual([b["description"] for b in apps["HEY"]["bindings"]], ["Email", "New email"])
+        self.assertEqual(apps["Word"]["bindings"], [])
+        # Once the overrides are generated and loaded, X's bindings follow it.
+        self.run_cli("bindings")
+        self.write(os.path.join(self.hypr, "bindings.lua"),
+                   'pcall(dofile, os.getenv("HOME") .. "/.config/hypr/webapp-switchboard.lua")\n')
+        data = json.loads(self.run_cli("list", "--json").stdout)
+        apps = {a["name"]: a for a in data["apps"]}
+        self.assertTrue(data["bindingsEnabled"])
+        self.assertTrue(all(b["follows"] for b in apps["X"]["bindings"]))
+        self.assertFalse(any(b["follows"] for b in apps["HEY"]["bindings"]))
+
     def test_bindings_remove(self):
         self.run_cli("set", "X", "--profile", "Profile 5")
         self.run_cli("bindings")

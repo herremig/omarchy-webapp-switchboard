@@ -7,9 +7,18 @@
   "column.browserDefault": "Browser · default %1",
   "profile.none": "Not set",
   "profile.label": "%1 · %2",
-  "status.apps": { "one": "%1 web app", "other": "%1 web apps" },
-  "status.custom": { "one": "%1 customised", "other": "%1 customised" },
-  "status.drift": { "one": "%1 setting was undone by a reinstall", "other": "%1 settings were undone by a reinstall" },
+  "status.apps": {
+    "one": "%1 web app",
+    "other": "%1 web apps"
+  },
+  "status.custom": {
+    "one": "%1 customised",
+    "other": "%1 customised"
+  },
+  "status.drift": {
+    "one": "%1 setting was undone by a reinstall",
+    "other": "%1 settings were undone by a reinstall"
+  },
   "status.applying": "Applying…",
   "status.failed": "Couldn't read your web apps",
   "row.drift": "Desktop file no longer matches your setting",
@@ -17,7 +26,20 @@
   "row.handler": "Opens through %1",
   "empty": "No Omarchy web apps found in ~/.local/share/applications.",
   "action.refresh": "Refresh",
-  "action.reapply": { "one": "Reapply %1", "other": "Reapply %1" },
-  "footer.note": "Click an app to open it. Changes apply at once; each desktop file is backed up first.",
-  "footer.drift": "Reinstalling a web app rewrites its launcher. Reapply restores your browser and profile."
+  "action.reapply": {
+    "one": "Reapply %1",
+    "other": "Reapply %1"
+  },
+  "footer.note": "Click an app or press Enter to open it. Click a profile chip to filter. Changes apply at once; each desktop file is backed up first.",
+  "footer.drift": "Reinstalling a web app rewrites its launcher. Reapply restores your browser and profile.",
+  "status.bindings": {
+    "one": "%1 key binding",
+    "other": "%1 key bindings"
+  },
+  "legend.browser": "%1 · %2",
+  "search.placeholder": "Search web apps, sites, profiles or keys",
+  "search.count": "%1 of %2",
+  "search.none": "No web app matches.",
+  "search.hint": "↑↓ select · Enter open",
+  "footer.bindingsOff": "Key bindings marked red still open Omarchy's default profile. Run omarchy-webapp-switchboard bindings to make them follow."
 }

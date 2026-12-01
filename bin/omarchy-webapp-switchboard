@@ -423,6 +423,7 @@ def scan_apps():
                 app["displayName"] = display or app["name"]
                 _, exec_value = read_key(lines, start, end, "Exec")
                 _, app["windowClass"] = read_key(lines, start, end, "StartupWMClass")
+                _, app["icon"] = read_key(lines, start, end, "Icon")
                 p = parse_exec(exec_value or "")
                 app.update(kind=p["kind"], browser=p["browser"], profile=p["profile"], url=p["url"])
                 if p["kind"] == "handler":
@@ -685,6 +686,25 @@ def bindings_text(cfg, apps):
     return "\n".join(out) + "\n"
 
 
+def bindings_by_app(cfg, apps):
+    """{app name: [{keys, description, follows}]}: the default web app bindings
+    that open each app's site, and whether they follow its setting right now."""
+    enabled = os.path.exists(BINDINGS_PATH) and bindings_loaded()
+    usable = [dict(a, setting=wanted(cfg, a) or ("", "")) for a in apps if not a["error"]]
+    configured = [a for a in usable if a["setting"][0] or a["setting"][1]]
+    out = {}
+    for keys, description, url, focus in default_webapp_bindings():
+        follows_app, _ = binding_app(url, configured)
+        same = [a for a in usable if app_host(a) == url_host(url)]
+        exact = [a for a in same if a["kind"] == "url" and a["url"].rstrip("/") == url.rstrip("/")]
+        owner = exact[0] if len(exact) == 1 else same[0] if len(same) == 1 else follows_app
+        if owner is None:
+            continue
+        follows = enabled and follows_app is not None and follows_app["name"] == owner["name"]
+        out.setdefault(owner["name"], []).append({"keys": keys, "description": description, "follows": follows})
+    return out
+
+
 def bindings_loaded():
     try:
         with open(USER_BINDINGS_PATH, encoding="utf-8") as fh:
@@ -741,6 +761,7 @@ def cmd_list(args):
     cfg = load_config()
     effective = default_webapp_browser()
     apps = scan_apps()
+    binds = bindings_by_app(cfg, apps)
     rows = []
     for a in apps:
         st = status(a, cfg, effective)
@@ -752,7 +773,8 @@ def cmd_list(args):
             "kind": a["kind"], "url": a["url"], "browser": a["browser"], "browserName": bname,
             "profile": a["profile"], "profileName": pname, "windowClass": a["windowClass"],
             "configured": None if w is None else {"browser": w[0], "profile": w[1]},
-            "status": st, "error": a["error"],
+            "status": st, "error": a["error"], "icon": a.get("icon") or "",
+            "bindings": binds.get(a["name"], []),
         })
     if args.json:
         browsers = []
@@ -762,6 +784,7 @@ def cmd_list(args):
         info = browser_info(effective)
         json.dump({"apps": rows, "browsers": browsers, "defaultBrowser": effective,
                    "defaultBrowserName": info["name"] if info else effective,
+                   "bindingsEnabled": os.path.exists(BINDINGS_PATH) and bindings_loaded(),
                    "config": CONFIG_PATH}, sys.stdout, indent=2)
         print()
         return 0

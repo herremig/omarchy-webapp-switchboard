@@ -10,8 +10,22 @@ like.
 It adds a link icon to the bar. Click it for a panel listing every web app
 with two dropdowns: **Browser** and **Profile**, filled from the Chromium-based
 browsers you have installed and the profiles each one has. A change applies at
-once. Click an app's name to open it. The icon lights up when a reinstall has undone one of your settings, and
+once. The icon lights up when a reinstall has undone one of your settings, and
 the panel offers **Reapply**.
+
+In the panel:
+
+- **Search**: just type. It matches app names, sites, browsers, profile names
+  and key bindings (`shift+x`, `post`). `↑`/`↓` select, `Enter` opens the app,
+  `Esc` clears the search and then closes the panel.
+- **Profile colours**: each profile gets a colour from your current theme's
+  palette, shown as a stripe on its apps and as a chip at the top. Click a chip
+  to show only that profile's apps.
+- **Key bindings**: each app shows the Omarchy key bindings that open its site,
+  as keycap chips. They're coloured like the profile when they follow your
+  setting, and red when the app has a setting the bindings don't follow yet
+  (see [Key bindings](#key-bindings)).
+- **Open**: click an app's name, or select it and press `Enter`.
 
 ## Install
 
