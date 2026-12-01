@@ -580,6 +580,7 @@ def cmd_list(args):
         w = wanted(cfg, a)
         rows.append({
             "name": a["name"], "displayName": a.get("displayName", a["name"]), "file": a["file"],
+            "desktopId": os.path.relpath(a["file"], APPS_DIR).replace(os.sep, "-"),
             "kind": a["kind"], "url": a["url"], "browser": a["browser"], "browserName": bname,
             "profile": a["profile"], "profileName": pname, "windowClass": a["windowClass"],
             "configured": None if w is None else {"browser": w[0], "profile": w[1]},

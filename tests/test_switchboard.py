@@ -257,6 +257,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(sorted(apps), ["HEY", "Word", "X"])
         self.assertEqual((apps["X"]["profile"], apps["X"]["profileName"], apps["X"]["status"]), ("Profile 5", "miguel", "unmanaged"))
         self.assertEqual(apps["HEY"]["kind"], "handler")
+        self.assertEqual(apps["X"]["desktopId"], "X.desktop")
 
     def test_import_then_reapply_is_noop(self):
         self.run_cli("import")

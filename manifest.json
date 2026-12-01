@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "herremig.webapp-switchboard",
   "name": "Webapp Switchboard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "herremig",
   "license": "MIT",
   "description": "Choose which browser and which browser profile each installed Omarchy web app opens in.",

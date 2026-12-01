@@ -10,7 +10,7 @@ like.
 It adds a link icon to the bar. Click it for a panel listing every web app
 with two dropdowns: **Browser** and **Profile**, filled from the Chromium-based
 browsers you have installed and the profiles each one has. A change applies at
-once. The icon lights up when a reinstall has undone one of your settings, and
+once. Click an app's name to open it. The icon lights up when a reinstall has undone one of your settings, and
 the panel offers **Reapply**.
 
 ## Install

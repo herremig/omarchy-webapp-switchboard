@@ -81,6 +81,7 @@ Panel {
         displayName: root.clip(a.displayName || a.name, 120),
         url: root.clip(a.url, 300),
         kind: a.kind === "handler" ? "handler" : "url",
+        desktopId: /^[^\/\x00-\x1f]{1,200}\.desktop$/.test(String(a.desktopId)) ? String(a.desktopId) : "",
         browser: idOk(browser) ? browser : "",
         browserName: root.clip(a.browserName, 60),
         profile: profOk(profile) ? profile : "",
@@ -169,6 +170,15 @@ Panel {
   }
 
   function reapply() { root.run(["reapply"]) }
+
+  // Open the app the way the shell's launcher does: gtk-launch resolves the
+  // entry (ids with spaces included) inside a uwsm scope. An argv list, so the
+  // name never passes through a shell.
+  function launch(app) {
+    if (!app.desktopId) return
+    root.close()
+    Quickshell.execDetached(["uwsm-app", "--", "gtk-launch", app.desktopId])
+  }
 
   ShellIpc {
     target: "herremig.webapp-switchboard"
@@ -463,11 +473,29 @@ Panel {
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(1)
 
-      PlainText {
+      Item {
         width: parent.width
-        text: row.app.displayName
-        font.bold: true
-        elide: Text.ElideRight
+        implicitHeight: nameText.implicitHeight
+
+        PlainText {
+          id: nameText
+          width: Math.min(implicitWidth, parent.width - openGlyph.width - Style.space(6))
+          text: row.app.displayName
+          color: launchMouse.containsMouse ? Commons.Color.accent : root.fg
+          font.bold: true
+          font.underline: launchMouse.containsMouse
+          elide: Text.ElideRight
+        }
+        PlainText {
+          id: openGlyph
+          anchors.left: nameText.right
+          anchors.leftMargin: Style.space(6)
+          anchors.verticalCenter: nameText.verticalCenter
+          visible: launchMouse.containsMouse
+          text: String.fromCodePoint(0xF03CC) // nf-md-open_in_new
+          color: Commons.Color.accent
+          font.pixelSize: Style.font.caption
+        }
       }
       PlainText {
         width: parent.width
@@ -479,6 +507,15 @@ Panel {
         font.pixelSize: Style.font.caption
         elide: Text.ElideMiddle
       }
+    }
+
+    MouseArea {
+      id: launchMouse
+      anchors.fill: rowText
+      enabled: row.app.desktopId !== ""
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.launch(row.app)
     }
 
     Dropdown {

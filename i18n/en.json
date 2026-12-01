@@ -18,6 +18,6 @@
   "empty": "No Omarchy web apps found in ~/.local/share/applications.",
   "action.refresh": "Refresh",
   "action.reapply": { "one": "Reapply %1", "other": "Reapply %1" },
-  "footer.note": "Changes apply at once. Each desktop file is backed up first.",
+  "footer.note": "Click an app to open it. Changes apply at once; each desktop file is backed up first.",
   "footer.drift": "Reinstalling a web app rewrites its launcher. Reapply restores your browser and profile."
 }
